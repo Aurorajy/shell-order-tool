@@ -68,6 +68,10 @@ def _parse_carrier_config():
 
 CARRIER_MAP = _parse_carrier_config()
 
+# 恒路：广东 + 9个城市 的订单单独归为「恒路」，其文件仍与金博通合并发送
+HENGLU = "恒路"
+HENGLU_CITIES = ["东莞", "深圳", "广州", "佛山", "中山", "惠州", "肇庆", "江门", "珠海"]
+
 # ============================================================
 # 从 .env 加载配置
 # ============================================================
@@ -164,6 +168,7 @@ T1_BT_DATE       = 71   # BT列 - SDCC 日期（用于匹配客户子表日期�
 # 表2（客户邮件）列索引（0-based）
 T2_ORDER_NO  = 0    # A列 - 单号
 T2_GKA       = 4    # E列 - GKA
+T2_CITY      = 7    # H列 - 城市
 T2_PROVINCE  = 9    # J列 - 省份
 T2_REMARK    = 13   # N列 - 备注
 T2_OTIF      = 16   # Q列 - OTIF
@@ -340,8 +345,8 @@ def _ntlm_login(conn, username, password):
         raise Exception(f"Type3: {code}")
 
 
-def send_email(receivers, subject, body, attachment_path):
-    """发送带附件的邮件，receivers 为分号分隔的邮箱字符串。成功返回 True"""
+def send_email(receivers, subject, body, attachment_paths):
+    """发送带附件的邮件，receivers 为分号分隔的邮箱字符串，attachment_paths 为文件路径列表。成功返回 True"""
     config = EMAIL_CONFIG
     to_list = [r.strip() for r in receivers.split(";") if r.strip()]
 
@@ -351,13 +356,14 @@ def send_email(receivers, subject, body, attachment_path):
     msg["Subject"] = subject
     msg.attach(MIMEText(body, "plain", "utf-8"))
 
-    with open(attachment_path, "rb") as f:
-        part = MIMEBase("application", "octet-stream")
-        part.set_payload(f.read())
-    encoders.encode_base64(part)
-    part.add_header("Content-Disposition", "attachment",
-                    filename=os.path.basename(attachment_path))
-    msg.attach(part)
+    for attachment_path in attachment_paths:
+        with open(attachment_path, "rb") as f:
+            part = MIMEBase("application", "octet-stream")
+            part.set_payload(f.read())
+        encoders.encode_base64(part)
+        part.add_header("Content-Disposition", "attachment",
+                        filename=os.path.basename(attachment_path))
+        msg.attach(part)
 
     def _try_plain():
         try:
@@ -574,6 +580,7 @@ def read_customer(filepath, target_date=None, filename_date=None):
         cols = {
             'order_no': T2_ORDER_NO,
             'gka':      T2_GKA,
+            'city':     T2_CITY,
             'province': T2_PROVINCE,
             'remark':   T2_REMARK,
             'otif':     T2_OTIF,
@@ -647,22 +654,33 @@ def get_carrier(province):
     return None
 
 
+def apply_henglu(row):
+    """广东 + 9个城市 → 恒路，其余保持按省份匹配的承运商"""
+    province = str(row.get('province', '')).strip()
+    city = str(row.get('city_cust', '')).strip()
+    if '广东' in province and any(c in city for c in HENGLU_CITIES):
+        return HENGLU
+    return row.get('carrier', '')
+
+
 def merge_and_process(sdcc_df, customer_dfs):
     """合并表1和表2，生成总表"""
     if len(customer_dfs) > 0:
         customer = pd.concat(customer_dfs, ignore_index=True)
         customer = customer.drop_duplicates(subset=['order_no_for_match'], keep='first')
     else:
-        customer = pd.DataFrame(columns=['order_no_for_match', 'gka', 'province', 'remark', 'otif'])
+        customer = pd.DataFrame(columns=['order_no_for_match', 'gka', 'province', 'city', 'remark', 'otif'])
 
     merged = sdcc_df.merge(
-        customer[['order_no_for_match', 'gka', 'province', 'remark', 'otif']],
+        customer[['order_no_for_match', 'gka', 'province', 'city', 'remark', 'otif']],
         on='order_no_for_match',
-        how='left'
+        how='left',
+        suffixes=('', '_cust'),
     )
 
-    # 省份来自表2 J列，据此匹配承运商
+    # 省份来自表2 J列，据此匹配承运商；广东+9城市再细分到恒路
     merged['carrier'] = merged['province'].apply(get_carrier)
+    merged['carrier'] = merged.apply(apply_henglu, axis=1)
     merged['unit_calc'] = merged.apply(calc_unit, axis=1)
 
     master = pd.DataFrame()
@@ -745,7 +763,7 @@ def write_and_send(master, output_dir):
         print(f"  [DRY RUN] 跳过发送总表 → {MASTER_RECIPIENTS}")
     else:
         print(f"  发送总表 → {MASTER_RECIPIENTS}", end="")
-        if send_email(MASTER_RECIPIENTS, subject, body, master_path):
+        if send_email(MASTER_RECIPIENTS, subject, body, [master_path]):
             print(" ✅")
         else:
             print(" ❌ 发送失败！")
@@ -762,7 +780,7 @@ def write_and_send(master, output_dir):
             print(f"  [DRY RUN] 跳过发送未匹配表 → {UNMATCHED_RECIPIENT}")
         else:
             print(f"  发送未匹配表 → {UNMATCHED_RECIPIENT}", end="")
-            if send_email(UNMATCHED_RECIPIENT, subject + "_未匹配", body, unmatched_path):
+            if send_email(UNMATCHED_RECIPIENT, subject + "_未匹配", body, [unmatched_path]):
                 print(" ✅")
             else:
                 print(" ❌ 发送失败！")
@@ -772,6 +790,16 @@ def write_and_send(master, output_dir):
         print("\n📁 生成承运商分表（跳过发邮件）...")
     else:
         print("\n📧 发送承运商邮件...")
+
+    # 恒路单独生成文件，但邮件与金博通合并（先于金博通生成，便于一起附件发送）
+    henglu_subset = master[master['承运商'] == HENGLU]
+    henglu_path = None
+    if len(henglu_subset) > 0:
+        henglu_path = os.path.join(output_dir, f'{HENGLU}.xlsx')
+        henglu_subset.to_excel(henglu_path, index=False)
+        auto_fit_columns(henglu_path)
+        print(f"  {HENGLU}: {len(henglu_subset)} 行 (与金博通合并发送)")
+
     for carrier in CARRIER_MAP:
         subset = master[master['承运商'] == carrier]
         if len(subset) == 0:
@@ -785,11 +813,15 @@ def write_and_send(master, output_dir):
             print(f"  {carrier}: {len(subset)} 行 (未配置邮箱，跳过)")
             continue
 
+        attachments = [path]
+        if carrier == "金博通" and henglu_path:
+            attachments.append(henglu_path)
+
         if dry_run:
             print(f"  {carrier}: {len(subset)} 行 → {receivers} [跳过]")
         else:
             print(f"  {carrier}: {len(subset)} 行 → {receivers}", end="")
-            if send_email(receivers, subject, body, path):
+            if send_email(receivers, subject, body, attachments):
                 print(" ✅")
             else:
                 print(" ❌ 发送失败！")
