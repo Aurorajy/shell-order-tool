@@ -1,6 +1,7 @@
 """测试发邮件：给富力达发送订单表"""
 import smtplib
 import socket
+from base64 import b64encode, b64decode
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from email.mime.base import MIMEBase
@@ -24,9 +25,17 @@ def _load_env():
 
 _load_env()
 
-SMTP_SERVER = "smtp.qq.com"
-SENDER = os.environ["QQ_EMAIL"]
-AUTH_CODE = os.environ["QQ_AUTH_CODE"]
+try:
+    import spnego
+    HAVE_SPNEGO = True
+except ImportError:
+    HAVE_SPNEGO = False
+
+SMTP_SERVER = os.environ.get("EMAIL_SMTP_SERVER", "owa.sinotrans.com")
+SMTP_PORT = int(os.environ.get("EMAIL_SMTP_PORT", "587"))
+SENDER = os.environ["EMAIL_SENDER"]
+AUTH_CODE = os.environ["EMAIL_PASSWORD"]
+NTLM_USER = os.environ.get("EMAIL_USERNAME", SENDER)
 RECEIVER = "auroraqjy@163.com"  # 富力达测试用
 DATE_STR = "20260624"
 TIMEOUT = 30
@@ -63,8 +72,44 @@ encoders.encode_base64(part)
 part.add_header("Content-Disposition", "attachment", filename=os.path.basename(ATTACHMENT))
 msg.attach(part)
 
-# 尝试发送：先 465 SSL，再 587 STARTTLS
-for port, use_ssl in [(465, True), (587, False)]:
+def _ntlm_login(conn, username, password):
+    conn.ehlo("test")
+    auth = spnego.client(username, password,
+                         hostname=conn.sock.getpeername()[0],
+                         service="SMTP", protocol="ntlm")
+    code, _ = conn.docmd("AUTH", "NTLM")
+    assert code == 334, f"AUTH NTLM: {code}"
+    out_token = auth.step(None)
+    code, resp = conn.docmd(b64encode(out_token).decode())
+    assert code == 334, f"NTLM Type1: {code}"
+    challenge = b64decode(resp.decode().strip())
+    out_token = auth.step(challenge)
+    code, _ = conn.docmd(b64encode(out_token).decode())
+    assert code == 235, f"NTLM Type3: {code}"
+
+# 发送：优先 NTLM，回退到标准 TLS
+if HAVE_SPNEGO:
+    try:
+        print(f"\nNTLM 连接 {SMTP_SERVER}:{SMTP_PORT} ...")
+        server = smtplib.SMTP(SMTP_SERVER, SMTP_PORT, timeout=TIMEOUT)
+        _ntlm_login(server, NTLM_USER, AUTH_CODE)
+        print("NTLM 认证成功，正在发送...")
+        server.sendmail(SENDER, [RECEIVER], msg.as_string())
+        server.quit()
+        print(f"\n✅ 发送成功！（NTLM 端口 {SMTP_PORT}）请检查收件箱。")
+        sys.exit(0)
+    except Exception as e:
+        print(f"NTLM 失败: {e}")
+        try: server.quit()
+        except: pass
+
+# 回退：标准 TLS + LOGIN
+ports_to_try = [(SMTP_PORT, SMTP_PORT == 465)]
+if 465 not in [p for p, _ in ports_to_try]:
+    ports_to_try.append((465, True))
+if 587 not in [p for p, _ in ports_to_try]:
+    ports_to_try.append((587, False))
+for port, use_ssl in ports_to_try:
     try:
         print(f"\n尝试连接 {SMTP_SERVER}:{port} ...")
         sys.stdout.flush()
@@ -92,4 +137,4 @@ for port, use_ssl in [(465, True), (587, False)]:
     except Exception as e:
         print(f"端口 {port} 失败: {e}")
 else:
-    print("\n❌ 所有端口均失败。请检查：1) 网络是否可访问 smtp.163.com  2) 授权码是否正确")
+    print(f"\n❌ 所有端口均失败。请检查：1) 网络是否可访问 {SMTP_SERVER}  2) 用户名密码是否正确")

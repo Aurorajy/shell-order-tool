@@ -32,7 +32,7 @@ def _load_env():
 
 _load_env()
 
-IMAP_SERVER = os.environ.get("EMAIL_IMAP_SERVER", "imap.qq.com")
+IMAP_SERVER = os.environ.get("EMAIL_IMAP_SERVER", "owa.sinotrans.com")
 IMAP_PORT = int(os.environ.get("EMAIL_IMAP_PORT", "993"))
 USERNAME = os.environ["EMAIL_USERNAME"]
 AUTH_CODE = os.environ["EMAIL_PASSWORD"]
