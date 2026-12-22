@@ -37,6 +37,23 @@ if getattr(sys, 'frozen', False):
 else:
     SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
+# ============================================================
+# 从 .env 加载配置（必须先于 CARRIER_MAP，否则承运商配置不生效）
+# ============================================================
+def _load_env():
+    env_path = os.path.join(SCRIPT_DIR, ".env")
+    if os.path.exists(env_path):
+        with open(env_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    key, val = line.split("=", 1)
+                    key, val = key.strip(), val.strip()
+                    if key not in os.environ:
+                        os.environ[key] = val
+
+_load_env()
+
 # 承运商 → 省份映射（可通过 .env 覆盖）
 def _parse_carrier_config():
     """从 .env 环境变量解析承运商配置，解析失败则用内置默认值"""
@@ -72,22 +89,9 @@ CARRIER_MAP = _parse_carrier_config()
 HENGLU = "恒路"
 HENGLU_CITIES = ["东莞", "深圳", "广州", "佛山", "中山", "惠州", "肇庆", "江门", "珠海"]
 
-# ============================================================
-# 从 .env 加载配置
-# ============================================================
-def _load_env():
-    env_path = os.path.join(SCRIPT_DIR, ".env")
-    if os.path.exists(env_path):
-        with open(env_path, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line and not line.startswith("#") and "=" in line:
-                    key, val = line.split("=", 1)
-                    key, val = key.strip(), val.strip()
-                    if key not in os.environ:
-                        os.environ[key] = val
-
-_load_env()
+# 路祥瑞鑫：天津订单按 Sold-To Party 拆分（12089555 归云途，其余归路祥瑞鑫）
+LUXIANG_RUIXIN = "路祥瑞鑫"
+LUXIANG_SOLD_TO = "12089555"
 
 # ============================================================
 # 邮件配置
@@ -167,6 +171,7 @@ T1_BT_DATE       = 71   # BT列 - SDCC 日期（用于匹配客户子表日期�
 
 # 表2（客户邮件）列索引（0-based）
 T2_ORDER_NO  = 0    # A列 - 单号
+T2_SOLD_TO   = 3    # D列 - Sold-To Party
 T2_GKA       = 4    # E列 - GKA
 T2_CITY      = 7    # H列 - 城市
 T2_PROVINCE  = 9    # J列 - 省份
@@ -579,6 +584,7 @@ def read_customer(filepath, target_date=None, filename_date=None):
 
         cols = {
             'order_no': T2_ORDER_NO,
+            'sold_to':  T2_SOLD_TO,
             'gka':      T2_GKA,
             'city':     T2_CITY,
             'province': T2_PROVINCE,
@@ -663,24 +669,37 @@ def apply_henglu(row):
     return row.get('carrier', '')
 
 
+def apply_tianjin_split(row):
+    """天津：Sold-To Party == 12089555 → 云途，其他 → 路祥瑞鑫"""
+    province = str(row.get('province', '')).strip()
+    if '天津' not in province:
+        return row.get('carrier', '')
+    sold_to = str(row.get('sold_to', '')).strip()
+    sold_to = re.sub(r'\.0$', '', sold_to)
+    if sold_to != LUXIANG_SOLD_TO:
+        return LUXIANG_RUIXIN
+    return row.get('carrier', '')
+
+
 def merge_and_process(sdcc_df, customer_dfs):
     """合并表1和表2，生成总表"""
     if len(customer_dfs) > 0:
         customer = pd.concat(customer_dfs, ignore_index=True)
         customer = customer.drop_duplicates(subset=['order_no_for_match'], keep='first')
     else:
-        customer = pd.DataFrame(columns=['order_no_for_match', 'gka', 'province', 'city', 'remark', 'otif'])
+        customer = pd.DataFrame(columns=['order_no_for_match', 'gka', 'province', 'city', 'sold_to', 'remark', 'otif'])
 
     merged = sdcc_df.merge(
-        customer[['order_no_for_match', 'gka', 'province', 'city', 'remark', 'otif']],
+        customer[['order_no_for_match', 'gka', 'province', 'city', 'sold_to', 'remark', 'otif']],
         on='order_no_for_match',
         how='left',
         suffixes=('', '_cust'),
     )
 
-    # 省份来自表2 J列，据此匹配承运商；广东+9城市再细分到恒路
+    # 省份来自表2 J列，据此匹配承运商；广东+9城市再细分到恒路；天津按 Sold-To 拆分
     merged['carrier'] = merged['province'].apply(get_carrier)
     merged['carrier'] = merged.apply(apply_henglu, axis=1)
+    merged['carrier'] = merged.apply(apply_tianjin_split, axis=1)
     merged['unit_calc'] = merged.apply(calc_unit, axis=1)
 
     master = pd.DataFrame()
