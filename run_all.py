@@ -104,6 +104,8 @@ def calc_sdcc_date(sub_mm, sub_dd):
 	sub_date = datetime(today.year, sub_mm, sub_dd)
 	if sub_date > today + timedelta(days=60):
 		sub_date = datetime(today.year - 1, sub_mm, sub_dd)
+	elif sub_date < today - timedelta(days=60):
+		sub_date = datetime(today.year + 1, sub_mm, sub_dd)
 	sdcc_date = sub_date - timedelta(days=1)
 	return sdcc_date.strftime("%Y-%m-%d")
 
@@ -161,6 +163,8 @@ if __name__ == "__main__":
 	sub_date = datetime(today.year, md[0], md[1])
 	if sub_date > today + timedelta(days=60):
 		sub_date = datetime(today.year - 1, md[0], md[1])
+	elif sub_date < today - timedelta(days=60):
+		sub_date = datetime(today.year + 1, md[0], md[1])
 	customer_target_str = sub_date.strftime("%Y%m%d")
 	print(f"输出目录: output/{customer_target_str}/")
 
